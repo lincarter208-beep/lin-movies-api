@@ -2,11 +2,18 @@
 const GITHUB_URL =
   "https://lincarter208-beep.github.io/Pr-stamo/contenido.js";
 
+const TMDB_BASE = "https://api.themoviedb.org/3";
+const TMDB_IMAGE = "https://image.tmdb.org/t/p";
+
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type"
 };
+
+// Caché temporal por instancia del Worker.
+const tmdbCache = new Map();
+const tmdbPending = new Map();
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data, null, 2), {
@@ -18,7 +25,6 @@ function json(data, status = 200) {
     }
   });
 }
-
 
 function onlyMovies(items) {
   return items
@@ -42,7 +48,6 @@ function onlyMovies(items) {
 }
 
 function parseGitHubCatalog(source) {
-  // Corrige el error de escritura del catálogo.
   source = source.replace(/backdr\s+op\s*:/g, "backdrop:");
 
   const match = source.match(
@@ -55,14 +60,11 @@ function parseGitHubCatalog(source) {
 
   let text = match[1];
 
-  // Convierte las propiedades JavaScript sin comillas
-  // en propiedades compatibles con JSON.
   text = text.replace(
     /([{,]\s*)([A-Za-z_$À-ÿ][\w$À-ÿ]*)\s*:/gu,
     '$1"$2":'
   );
 
-  // Elimina comas finales.
   text = text.replace(/,\s*([}\]])/g, "$1");
 
   try {
@@ -85,7 +87,6 @@ async function getGitHubMovies() {
   return onlyMovies(parseGitHubCatalog(source));
 }
 
-// Lee el catálogo administrador mediante Service Binding.
 async function getAdminMovies(env) {
   if (!env.ADMIN_API) {
     throw new Error("Falta configurar el Service Binding ADMIN_API");
@@ -112,7 +113,6 @@ async function getAdminMovies(env) {
   return onlyMovies(catalogo);
 }
 
-// Combina las dos fuentes. El administrador tiene prioridad.
 function combineMovies(github, admin) {
   const movies = new Map();
 
@@ -147,6 +147,135 @@ async function getMovies(env) {
   return combineMovies(github, admin);
 }
 
+// Consulta los metadatos de una película en TMDB.
+async function getTMDBMovie(id, env) {
+  const apiKey = env.TMDB_API_KEY;
+
+  if (!apiKey) {
+    return null;
+  }
+
+  const movieId = String(id || "");
+
+  if (!/^\d+$/.test(movieId) || movieId === "0") {
+    return null;
+  }
+
+  const cached = tmdbCache.get(movieId);
+
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  // Evita consultas duplicadas simultáneas.
+  if (tmdbPending.has(movieId)) {
+    return tmdbPending.get(movieId);
+  }
+
+  const requestPromise = (async () => {
+    try {
+      const endpoint = new URL(
+        `${TMDB_BASE}/movie/${movieId}`
+      );
+
+      endpoint.searchParams.set("api_key", apiKey);
+      endpoint.searchParams.set("language", "es-ES");
+
+      const response = await fetch(endpoint.toString());
+
+      if (!response.ok) {
+        return null;
+      }
+
+      const data = await response.json();
+
+      const metadata = {
+        poster: data.poster_path
+          ? `${TMDB_IMAGE}/w500${data.poster_path}`
+          : "",
+
+        backdrop: data.backdrop_path
+          ? `${TMDB_IMAGE}/original${data.backdrop_path}`
+          : "",
+
+        overview: data.overview || ""
+      };
+
+      // Conserva el resultado durante 24 horas.
+      tmdbCache.set(movieId, {
+        data: metadata,
+        expiresAt: Date.now() + 24 * 60 * 60 * 1000
+      });
+
+      return metadata;
+
+    } catch (error) {
+      return null;
+    } finally {
+      tmdbPending.delete(movieId);
+    }
+  })();
+
+  tmdbPending.set(movieId, requestPromise);
+
+  return requestPromise;
+}
+
+// Completa únicamente los datos que faltan.
+async function enrichMovie(movie, env) {
+  const poster = movie.poster || movie.póster || "";
+  const backdrop = movie.backdrop || movie.fondo || "";
+  const overview = movie.overview || movie.Overview || "";
+
+  if (poster && backdrop && overview) {
+    return movie;
+  }
+
+  const metadata = await getTMDBMovie(movie.id, env);
+
+  if (!metadata) {
+    return movie;
+  }
+
+  return {
+    ...movie,
+
+    poster: poster || metadata.poster,
+    backdrop: backdrop || metadata.backdrop,
+    overview: overview || metadata.overview
+  };
+}
+
+// Enriquece una lista sin realizar todas las consultas a la vez.
+async function enrichMovies(movies, env) {
+  const result = new Array(movies.length);
+  let index = 0;
+
+  const worker = async () => {
+    while (true) {
+      const current = index++;
+
+      if (current >= movies.length) {
+        return;
+      }
+
+      result[current] = await enrichMovie(
+        movies[current],
+        env
+      );
+    }
+  };
+
+  const workers = Array.from(
+    { length: Math.min(8, movies.length) },
+    () => worker()
+  );
+
+  await Promise.all(workers);
+
+  return result;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -157,14 +286,18 @@ export default {
     }
 
     if (request.method !== "GET") {
-      return json({ ok: false, error: "Método no permitido" }, 405);
+      return json({
+        ok: false,
+        error: "Método no permitido"
+      }, 405);
     }
 
     if (path === "/") {
       return json({
         ok: true,
         name: "L!N MOVIES PUBLIC API",
-        version: "2.0",
+        version: "3.0",
+        tmdb: "integrado",
         endpoints: [
           "/v1/movies",
           "/v1/search?q=nombre",
@@ -175,33 +308,68 @@ export default {
     }
 
     try {
+      // Las estadísticas no necesitan consultar TMDB.
+      if (path === "/v1/stats") {
+        const movies = await getMovies(env);
+
+        return json({
+          ok: true,
+          total: movies.length,
+          peliculas: movies.length,
+          series: 0,
+          fuentes: ["GitHub", "Administrador"],
+          metadatos: "TMDB"
+        });
+      }
+
       const movies = await getMovies(env);
 
       if (path === "/v1/movies") {
-        const q = (url.searchParams.get("q") || "").toLowerCase();
-        const page = Math.max(1, Number(url.searchParams.get("page")) || 1);
+        const q = (
+          url.searchParams.get("q") || ""
+        ).trim().toLowerCase();
+
+        const page = Math.max(
+          1,
+          Number(url.searchParams.get("page")) || 1
+        );
+
         const limit = Math.min(
           500,
-          Math.max(1, Number(url.searchParams.get("limit")) || 100)
+          Math.max(
+            1,
+            Number(url.searchParams.get("limit")) || 100
+          )
         );
 
         const filtered = movies.filter(item =>
-          !q || String(item.title || "").toLowerCase().includes(q)
+          !q || String(item.title || "")
+            .toLowerCase()
+            .includes(q)
         );
 
         const start = (page - 1) * limit;
+
+        const selected = filtered.slice(
+          start,
+          start + limit
+        );
+
+        const enriched = await enrichMovies(selected, env);
 
         return json({
           ok: true,
           total: filtered.length,
           page,
           limit,
-          peliculas: filtered.slice(start, start + limit)
+          peliculas: enriched
         });
       }
 
       if (path === "/v1/search") {
-        const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+        const q = (
+          url.searchParams.get("q") || ""
+        ).trim().toLowerCase();
 
         if (!q) {
           return json({
@@ -211,31 +379,33 @@ export default {
         }
 
         const resultados = movies.filter(item =>
-          String(item.title || "").toLowerCase().includes(q)
+          String(item.title || "")
+            .toLowerCase()
+            .includes(q)
+        );
+
+        const enriched = await enrichMovies(
+          resultados,
+          env
         );
 
         return json({
           ok: true,
-          total: resultados.length,
-          resultados
+          total: enriched.length,
+          resultados: enriched
         });
       }
 
-      if (path === "/v1/stats") {
-        return json({
-          ok: true,
-          total: movies.length,
-          peliculas: movies.length,
-          series: 0,
-          fuentes: ["GitHub", "Administrador"]
-        });
-      }
-
-      const match = path.match(/^\/v1\/movies\/([^/]+)$/);
+      const match = path.match(
+        /^\/v1\/movies\/([^/]+)$/
+      );
 
       if (match) {
         const id = decodeURIComponent(match[1]);
-        const movie = movies.find(item => String(item.id) === id);
+
+        const movie = movies.find(
+          item => String(item.id) === id
+        );
 
         if (!movie) {
           return json({
@@ -244,10 +414,18 @@ export default {
           }, 404);
         }
 
-        return json({ ok: true, pelicula: movie });
+        const enriched = await enrichMovie(movie, env);
+
+        return json({
+          ok: true,
+          pelicula: enriched
+        });
       }
 
-      return json({ ok: false, error: "Ruta no encontrada" }, 404);
+      return json({
+        ok: false,
+        error: "Ruta no encontrada"
+      }, 404);
 
     } catch (error) {
       return json({

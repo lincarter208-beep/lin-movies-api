@@ -19,29 +19,57 @@ function json(data, status = 200) {
   });
 }
 
+
 function onlyMovies(items) {
-  return items.filter(item =>
-    item &&
-    String(item.type || "").toLowerCase() === "movie"
-  );
+  return items
+    .filter(item => {
+      if (!item) return false;
+
+      const type = String(item.type || item.tipo || "")
+        .trim()
+        .toLowerCase();
+
+      return ["movie", "película", "pelicula"].includes(type);
+    })
+    .map(item => ({
+      ...item,
+      type: "movie",
+      title: item.title || item.título || item.Título || item.titulo || "",
+      poster: item.poster || item.póster || "",
+      backdrop: item.backdrop || item.fondo || "",
+      overview: item.overview || item.Overview || ""
+    }));
 }
 
-// Convierte el contenido JavaScript de GitHub en datos JSON.
 function parseGitHubCatalog(source) {
+  // Corrige el error de escritura del catálogo.
+  source = source.replace(/backdr\s+op\s*:/g, "backdrop:");
+
   const match = source.match(
-    /(?:window\.)?LIN_CONTENIDO\s*=\s*(\[[\s\S]*?\])\s*;/
+    /(?:window\.)?LIN_CONTENIDO\s*=\s*(\[[\s\S]*\])\s*;?\s*$/
   );
 
   if (!match) {
-    throw new Error("No se encontró window.LIN_CONTENIDO");
+    throw new Error("No se encontró el array LIN_CONTENIDO");
   }
 
   let text = match[1];
 
-  // El catálogo debe contener objetos JavaScript compatibles con JSON.
+  // Convierte las propiedades JavaScript sin comillas
+  // en propiedades compatibles con JSON.
+  text = text.replace(
+    /([{,]\s*)([A-Za-z_$À-ÿ][\w$À-ÿ]*)\s*:/gu,
+    '$1"$2":'
+  );
+
+  // Elimina comas finales.
   text = text.replace(/,\s*([}\]])/g, "$1");
 
-  return JSON.parse(text);
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error("Error leyendo contenido.js: " + error.message);
+  }
 }
 
 async function getGitHubMovies() {

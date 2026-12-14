@@ -1,0 +1,14 @@
+
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lin-movies-api",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-14",
+  "workers_dev": true,
+  "services": [
+    {
+      "binding": "ADMIN_API",
+      "service": "lin-admin-api"
+    }
+  ]
+}
